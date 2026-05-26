@@ -1,0 +1,679 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Geometric Galaxy — Graphics Pipeline Demo</title>
+  <style>
+    /* -------------------------------------------------------
+       CSS: Layout & HUD styling (no pipeline logic here)
+    ------------------------------------------------------- */
+    *, *::before, *::after { margin: 0; padding: 0; box-sizing: border-box; }
+
+    body {
+      background: #000;
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      justify-content: center;
+      height: 100vh;
+      overflow: hidden;
+      font-family: 'Courier New', monospace;
+    }
+
+    canvas {
+      display: block;
+      cursor: crosshair;
+    }
+
+    /* HUD overlay */
+    #hud {
+      position: fixed;
+      top: 14px;
+      left: 14px;
+      color: rgba(200, 220, 255, 0.75);
+      font-size: 11px;
+      line-height: 1.8;
+      pointer-events: none;
+      text-shadow: 0 0 6px #00f;
+    }
+    #hud h2 {
+      font-size: 13px;
+      margin-bottom: 4px;
+      color: #adf;
+      letter-spacing: 2px;
+      text-transform: uppercase;
+    }
+    #hud .stage { display: flex; align-items: center; gap: 6px; }
+    #hud .dot   { width: 8px; height: 8px; border-radius: 50%; display: inline-block; }
+    #hud .app   { background: #64b5f6; }
+    #hud .geo   { background: #81c784; }
+    #hud .ras   { background: #ef9a9a; }
+
+    #tip {
+      position: fixed;
+      bottom: 14px;
+      left: 50%;
+      transform: translateX(-50%);
+      color: rgba(255,255,255,0.4);
+      font-size: 11px;
+      pointer-events: none;
+    }
+  </style>
+</head>
+<body>
+
+<canvas id="c"></canvas>
+
+<div id="hud">
+  <h2>Graphics Pipeline</h2>
+  <div class="stage"><span class="dot app"></span> Application Stage — scene state, physics, input</div>
+  <div class="stage"><span class="dot geo"></span> Geometry Stage &nbsp; — transforms, rotation, orbit math</div>
+  <div class="stage"><span class="dot ras"></span> Rasterization Stage — canvas draw calls, pixel fill</div>
+</div>
+
+<div id="tip">Click anywhere to launch a shooting star · Mouse-over to warp the nebula</div>
+
+<script>
+/* ================================================================
+   GEOMETRIC GALAXY — HTML5 Canvas Graphics Pipeline Demonstration
+   Unit : Multimedia Applications
+   Student : Muiyuro | Strathmore University
+   ================================================================
+
+   The three stages of the real-time graphics pipeline are mapped
+   onto the CPU + Canvas 2D API as follows:
+
+   ┌─────────────────────────────────────────────────────────────┐
+   │ APPLICATION STAGE  (CPU)                                    │
+   │  • Scene-graph definition (objects, properties)             │
+   │  • Simulation / physics update each frame                   │
+   │  • User-input handling (mouse, click)                       │
+   │  • Driving the animation loop (requestAnimationFrame)       │
+   ├─────────────────────────────────────────────────────────────┤
+   │ GEOMETRY STAGE  (CPU — canvas has no GPU vertex shader)     │
+   │  • 2-D rotation matrix applied to spike vertices            │
+   │  • Model-to-world translation (orbital positioning)         │
+   │  • Nested local→world transforms (moon orbiting planet)     │
+   │  • Vertex generation for polygon shapes                     │
+   ├─────────────────────────────────────────────────────────────┤
+   │ RASTERIZATION STAGE  (Canvas 2D rasteriser)                 │
+   │  • ctx.arc / ctx.lineTo — scan-line fill of primitives      │
+   │  • Gradient fills simulate per-fragment lighting/blending   │
+   │  • Alpha compositing for glow and trail effects             │
+   │  • ctx.drawImage for offscreen compositing                  │
+   └─────────────────────────────────────────────────────────────┘
+================================================================ */
+
+// ─────────────────────────────────────────────────────────────────
+// APPLICATION STAGE ① — Canvas Setup
+// Resize canvas to fill the viewport; re-apply on window resize.
+// ─────────────────────────────────────────────────────────────────
+const canvas = document.getElementById('c');
+const ctx    = canvas.getContext('2d');
+
+function resize() {
+  canvas.width  = window.innerWidth;
+  canvas.height = window.innerHeight;
+}
+resize();
+window.addEventListener('resize', resize);
+
+// Convenience aliases updated each frame
+let W, H, CX, CY;
+function updateDimensions() {
+  W  = canvas.width;
+  H  = canvas.height;
+  CX = W / 2;
+  CY = H / 2;
+}
+
+
+// ─────────────────────────────────────────────────────────────────
+// APPLICATION STAGE ② — Scene-Graph Definitions
+// All scene objects are plain JS objects (CPU-side data).
+// ─────────────────────────────────────────────────────────────────
+
+/* --- Object 1 : THE SUN ---
+   A central star with a spike corona that rotates over time.     */
+const sun = {
+  radius      : 55,
+  color       : '#FFD54F',
+  glowColor   : '#FF6F00',
+  spikes      : 14,          // number of corona spikes
+  spikeLen    : 38,          // length beyond sun radius
+  rotSpeed    : 0.25,        // radians per second
+  pulseSpeed  : 1.4,         // glow pulse frequency
+  rotation    : 0            // current rotation angle (updated each frame)
+};
+
+/* --- Object 2 : PLANET ALPHA  (Earth-like, with moon) ---       */
+const alpha = {
+  name        : 'Alpha',
+  orbitR      : 160,
+  radius      : 22,
+  color       : '#29B6F6',   // cyan-blue
+  orbitSpeed  : 0.55,        // rad/s
+  angle       : 0.4,
+  selfRot     : 0,
+  selfRotSpd  : 1.8,
+  /* moon */
+  moonOrbitR  : 38,
+  moonRadius  : 8,
+  moonAngle   : 0,
+  moonSpeed   : 3.0
+};
+
+/* --- Object 3 : PLANET BETA  (gas-giant with rings) ---         */
+const beta = {
+  name        : 'Beta',
+  orbitR      : 290,
+  radius      : 38,
+  color       : '#AB47BC',   // violet
+  orbitSpeed  : 0.28,
+  angle       : Math.PI,     // start on opposite side of sun
+  selfRot     : 0,
+  selfRotSpd  : 0.9,
+  hasRings    : true
+};
+
+/* --- Star field (background) ---                                 */
+const STAR_COUNT = 220;
+const stars = Array.from({ length: STAR_COUNT }, () => ({
+  x           : Math.random(),   // stored as fraction 0-1 so it scales
+  y           : Math.random(),
+  r           : Math.random() * 1.4 + 0.2,
+  brightness  : Math.random(),
+  twinkleFreq : Math.random() * 2.5 + 0.5
+}));
+
+/* --- Asteroid belt ---                                           */
+const ASTEROID_COUNT = 70;
+const asteroids = Array.from({ length: ASTEROID_COUNT }, (_, i) => ({
+  angle  : (i / ASTEROID_COUNT) * Math.PI * 2,
+  orbitR : 218 + (Math.random() - 0.5) * 28,
+  r      : Math.random() * 2.8 + 0.6,
+  speed  : 0.12 + Math.random() * 0.06,
+  alpha  : Math.random() * 0.5 + 0.25
+}));
+
+/* --- Shooting stars (spawned on demand) ---                      */
+let shootingStars = [];
+
+/* --- Nebula warping (mouse-driven) ---                           */
+let mouseNX = 0.5, mouseNY = 0.5;   // normalised 0-1
+
+
+// ─────────────────────────────────────────────────────────────────
+// APPLICATION STAGE ③ — Input Handling
+// Processes mouse/click events and updates application state.
+// ─────────────────────────────────────────────────────────────────
+
+canvas.addEventListener('click', e => {
+  /* APPLICATION: spawn a shooting star at the click position.    */
+  const angle = Math.atan2(CY - e.clientY, CX - e.clientX)
+                + (Math.random() - 0.5) * 0.8;
+  const speed = Math.random() * 5 + 3;
+  shootingStars.push({
+    x: e.clientX, y: e.clientY,
+    vx: Math.cos(angle) * speed,
+    vy: Math.sin(angle) * speed,
+    life: 1.0,          // 1 → 0 over its lifetime
+    decay: 0.025 + Math.random() * 0.015
+  });
+});
+
+canvas.addEventListener('mousemove', e => {
+  /* APPLICATION: track normalised mouse position for nebula warp */
+  mouseNX = e.clientX / window.innerWidth;
+  mouseNY = e.clientY / window.innerHeight;
+});
+
+
+// ─────────────────────────────────────────────────────────────────
+// GEOMETRY STAGE ① — Mathematical Transform Helpers
+// These functions implement the per-vertex operations that a GPU
+// vertex-shader would perform (rotation matrix, translation, etc.)
+// ─────────────────────────────────────────────────────────────────
+
+/**
+ * GEOMETRY: 2-D rotation matrix applied to a vector (x, y).
+ * Equivalent to:  [ cos θ  -sin θ ] [x]
+ *                 [ sin θ   cos θ ] [y]
+ */
+function rotate2D(x, y, theta) {
+  return {
+    x: x * Math.cos(theta) - y * Math.sin(theta),
+    y: x * Math.sin(theta) + y * Math.cos(theta)
+  };
+}
+
+/**
+ * GEOMETRY: Model-to-world translation.
+ * Moves a point from local (object) space to world space.
+ */
+function localToWorld(lx, ly, wx, wy) {
+  return { x: wx + lx, y: wy + ly };
+}
+
+/**
+ * GEOMETRY: Parametric position on a circular orbit.
+ * Returns the world-space position of an object at 'angle' on
+ * a circle of radius 'r' centred at (cx, cy).
+ */
+function orbitalPos(cx, cy, r, angle) {
+  return {
+    x: cx + r * Math.cos(angle),
+    y: cy + r * Math.sin(angle)
+  };
+}
+
+/**
+ * GEOMETRY: Spike-polygon vertex generation.
+ * Produces world-space vertices for a star/corona shape by
+ * alternating between inner and outer radii.
+ * This is analogous to a vertex-buffer being populated on the CPU
+ * before uploading to the GPU.
+ */
+function buildSpikeVertices(cx, cy, innerR, outerR, numSpikes, rotation) {
+  const verts = [];
+  const total = numSpikes * 2;
+  for (let i = 0; i < total; i++) {
+    const theta = (i / total) * Math.PI * 2 + rotation;
+    const r     = (i % 2 === 0) ? outerR : innerR;
+    /* GEOMETRY: rotate radial vector, then translate to world space */
+    const local = rotate2D(r, 0, theta);
+    const world = localToWorld(local.x, local.y, cx, cy);
+    verts.push(world);
+  }
+  return verts;
+}
+
+
+// ─────────────────────────────────────────────────────────────────
+// RASTERIZATION STAGE — Draw Call Helpers
+// Each function below converts geometric data into pixels by
+// issuing canvas 2D draw calls (fill/stroke of primitives).
+// The canvas rasteriser performs scan-line fill, anti-aliasing,
+// and alpha-compositing — the equivalent of the fragment stage.
+// ─────────────────────────────────────────────────────────────────
+
+/**
+ * RASTERIZATION: Fill the background with a space gradient and
+ * draw a subtle nebula cloud driven by the mouse position.
+ * (Analogous to clearing the framebuffer + drawing a skybox.)
+ */
+function rasterizeBackground(t) {
+  // Hard clear
+  ctx.fillStyle = '#01020C';
+  ctx.fillRect(0, 0, W, H);
+
+  /* Nebula — two large radial gradients offset by mouse position  */
+  const nx = W * (0.3 + mouseNX * 0.4);
+  const ny = H * (0.3 + mouseNY * 0.4);
+
+  // RASTERIZATION: radial gradient fill (alpha-blended fragment colour)
+  const neb1 = ctx.createRadialGradient(nx, ny, 0, nx, ny, W * 0.45);
+  neb1.addColorStop(0,   'rgba(30, 10, 70, 0.18)');
+  neb1.addColorStop(0.5, 'rgba(10, 30, 80, 0.10)');
+  neb1.addColorStop(1,   'transparent');
+  ctx.fillStyle = neb1;
+  ctx.fillRect(0, 0, W, H);
+
+  const neb2 = ctx.createRadialGradient(W - nx, H - ny, 0, W - nx, H - ny, W * 0.4);
+  neb2.addColorStop(0,   'rgba(60, 0, 40, 0.14)');
+  neb2.addColorStop(1,   'transparent');
+  ctx.fillStyle = neb2;
+  ctx.fillRect(0, 0, W, H);
+}
+
+/**
+ * RASTERIZATION: Draw each star as a tiny filled circle.
+ * Brightness is modulated with a sine wave (twinkle effect) —
+ * analogous to per-fragment colour interpolation.
+ */
+function rasterizeStars(t) {
+  stars.forEach(s => {
+    const bri = 0.35 + 0.65 * Math.abs(Math.sin(t * s.twinkleFreq + s.x * 10));
+    ctx.beginPath();
+    ctx.arc(s.x * W, s.y * H, s.r, 0, Math.PI * 2);
+    // RASTERIZATION: fill primitive → pixels written to framebuffer
+    ctx.fillStyle = `rgba(255,255,255,${bri.toFixed(2)})`;
+    ctx.fill();
+  });
+}
+
+/**
+ * RASTERIZATION: Draw a soft radial glow halo (additive blending).
+ */
+function rasterizeGlow(x, y, innerR, outerR, colInner, colOuter) {
+  const g = ctx.createRadialGradient(x, y, innerR * 0.2, x, y, outerR);
+  g.addColorStop(0, colInner);
+  g.addColorStop(1, colOuter);
+  ctx.beginPath();
+  ctx.arc(x, y, outerR, 0, Math.PI * 2);
+  ctx.fillStyle = g;
+  ctx.fill();
+}
+
+/**
+ * RASTERIZATION: Draw a dashed orbital ring.
+ */
+function rasterizeOrbit(cx, cy, r) {
+  ctx.beginPath();
+  ctx.arc(cx, cy, r, 0, Math.PI * 2);
+  ctx.strokeStyle = 'rgba(255,255,255,0.07)';
+  ctx.lineWidth   = 0.8;
+  ctx.setLineDash([5, 10]);
+  ctx.stroke();
+  ctx.setLineDash([]);
+}
+
+/**
+ * RASTERIZATION: Rasterize the Sun.
+ * Uses the spike vertices produced in the GEOMETRY stage.
+ */
+function rasterizeSun(t) {
+  const x = CX, y = CY;
+  const pulse = 1 + 0.06 * Math.sin(t * sun.pulseSpeed);
+
+  // --- outer glow halo ---
+  // RASTERIZATION: large translucent radial gradient for atmospheric glow
+  rasterizeGlow(x, y, sun.radius, sun.radius * 3.2 * pulse,
+    'rgba(255,200,50,0.35)', 'transparent');
+
+  /* GEOMETRY → RASTERIZATION:
+     1. Geometry stage builds the spike vertex buffer (buildSpikeVertices).
+     2. Rasterization stage traces the path and fills it.            */
+  const spikes = buildSpikeVertices(
+    x, y,
+    sun.radius + 6,
+    sun.radius + sun.spikeLen * pulse,
+    sun.spikes,
+    sun.rotation              // ← current rotation angle
+  );
+
+  ctx.beginPath();
+  ctx.moveTo(spikes[0].x, spikes[0].y);
+  for (let i = 1; i < spikes.length; i++) ctx.lineTo(spikes[i].x, spikes[i].y);
+  ctx.closePath();
+
+  // RASTERIZATION: gradient fill for the corona polygon
+  const coronaGrad = ctx.createRadialGradient(x, y, sun.radius, x, y, sun.radius + sun.spikeLen);
+  coronaGrad.addColorStop(0, 'rgba(255,220,80,0.8)');
+  coronaGrad.addColorStop(1, 'rgba(255,80,0,0.0)');
+  ctx.fillStyle = coronaGrad;
+  ctx.fill();
+
+  // --- sun disc ---
+  // RASTERIZATION: filled circle with radial gradient (diffuse + specular lighting approx)
+  const discGrad = ctx.createRadialGradient(
+    x - sun.radius * 0.3, y - sun.radius * 0.3, sun.radius * 0.05,
+    x, y, sun.radius
+  );
+  discGrad.addColorStop(0,   '#FFFDE7');
+  discGrad.addColorStop(0.4, '#FFD740');
+  discGrad.addColorStop(1,   '#E65100');
+  ctx.beginPath();
+  ctx.arc(x, y, sun.radius, 0, Math.PI * 2);
+  ctx.fillStyle = discGrad;
+  ctx.fill();
+
+  // RASTERIZATION: faint surface shimmer rings
+  for (let i = 0; i < 3; i++) {
+    const sr = sun.radius * (0.45 + i * 0.22) + 2.5 * Math.sin(t * 3 + i * 1.2);
+    ctx.beginPath();
+    ctx.arc(x, y, sr, 0, Math.PI * 2);
+    ctx.strokeStyle = 'rgba(255,255,200,0.12)';
+    ctx.lineWidth   = 1.5;
+    ctx.stroke();
+  }
+}
+
+/**
+ * RASTERIZATION: Rasterize the asteroid belt.
+ * Each asteroid's position is computed via the GEOMETRY orbit
+ * transform, then drawn as a small filled circle.
+ */
+function rasterizeAsteroids() {
+  asteroids.forEach(a => {
+    /* GEOMETRY: orbital position transform (updated in app-stage loop) */
+    const p = orbitalPos(CX, CY, a.orbitR, a.angle);
+    ctx.beginPath();
+    ctx.arc(p.x, p.y, a.r, 0, Math.PI * 2);
+    // RASTERIZATION: fragment colour for the asteroid pixel
+    ctx.fillStyle = `rgba(160,140,100,${a.alpha})`;
+    ctx.fill();
+  });
+}
+
+/**
+ * RASTERIZATION: Rasterize a planet and any child bodies (moon/rings).
+ * Demonstrates NESTED transforms: planet orbits sun, moon orbits planet.
+ */
+function rasterizePlanet(planet, t) {
+  /* GEOMETRY: compute planet world-space position from orbital params */
+  const pos = orbitalPos(CX, CY, planet.orbitR, planet.angle);
+
+  // draw orbit guide
+  rasterizeOrbit(CX, CY, planet.orbitR);
+
+  // planet atmosphere glow
+  rasterizeGlow(pos.x, pos.y, planet.radius, planet.radius * 2.8,
+    hexAlpha(planet.color, 0.25), 'transparent');
+
+  // --- planet disc ---
+  // RASTERIZATION: gradient-filled circle simulating diffuse lighting
+  const pGrad = ctx.createRadialGradient(
+    pos.x - planet.radius * 0.3, pos.y - planet.radius * 0.35, planet.radius * 0.05,
+    pos.x, pos.y, planet.radius
+  );
+  pGrad.addColorStop(0,   '#fff');
+  pGrad.addColorStop(0.2, planet.color);
+  pGrad.addColorStop(1,   darken(planet.color, 0.45));
+  ctx.beginPath();
+  ctx.arc(pos.x, pos.y, planet.radius, 0, Math.PI * 2);
+  ctx.fillStyle = pGrad;
+  ctx.fill();
+
+  // RASTERIZATION: surface band detail (texture approximation via clipped strips)
+  ctx.save();
+  ctx.beginPath();
+  ctx.arc(pos.x, pos.y, planet.radius, 0, Math.PI * 2);
+  ctx.clip();
+  for (let b = -planet.radius; b < planet.radius; b += 9) {
+    ctx.fillStyle = 'rgba(0,0,0,0.12)';
+    ctx.fillRect(pos.x - planet.radius, pos.y + b, planet.radius * 2, 4);
+  }
+  ctx.restore();
+
+  // --- planetary rings (Beta only) ---
+  if (planet.hasRings) {
+    ctx.save();
+    ctx.translate(pos.x, pos.y);
+    // GEOMETRY: non-uniform scale to project circle into an ellipse
+    //           (simulates perspective tilt of the ring plane)
+    ctx.scale(1.0, 0.28);
+    for (let ri = 0; ri < 3; ri++) {
+      const rr = planet.radius * (1.6 + ri * 0.28);
+      const lw = 4 + ri * 2;
+      ctx.beginPath();
+      ctx.arc(0, 0, rr, 0, Math.PI * 2);
+      ctx.strokeStyle = `rgba(200,160,230,${0.35 - ri * 0.08})`;
+      ctx.lineWidth   = lw;
+      ctx.stroke();
+    }
+    ctx.restore();
+  }
+
+  // --- moon (Alpha only) ---
+  if (planet.moonOrbitR) {
+    /* GEOMETRY: nested orbital transform.
+       Moon position is relative to the planet, which is itself
+       at a position derived from the sun-centred orbital transform.
+       This is equivalent to a two-level model-matrix hierarchy.     */
+    const moonPos = orbitalPos(pos.x, pos.y, planet.moonOrbitR, planet.moonAngle);
+
+    // RASTERIZATION: faint moon-orbit path
+    rasterizeOrbit(pos.x, pos.y, planet.moonOrbitR);
+
+    // RASTERIZATION: moon disc with gradient
+    const mGrad = ctx.createRadialGradient(
+      moonPos.x - 2, moonPos.y - 2, 1,
+      moonPos.x, moonPos.y, planet.moonRadius
+    );
+    mGrad.addColorStop(0, '#e0e0e0');
+    mGrad.addColorStop(1, '#606060');
+    ctx.beginPath();
+    ctx.arc(moonPos.x, moonPos.y, planet.moonRadius, 0, Math.PI * 2);
+    ctx.fillStyle = mGrad;
+    ctx.fill();
+  }
+
+  return pos;   // caller uses this for label placement
+}
+
+/**
+ * RASTERIZATION: Draw a shooting star trail + head.
+ */
+function rasterizeShootingStars() {
+  shootingStars.forEach(s => {
+    const a = s.life;
+    // RASTERIZATION: gradient line for the tail (alpha-blended stroke)
+    ctx.beginPath();
+    ctx.moveTo(s.x, s.y);
+    ctx.lineTo(s.x - s.vx * 10, s.y - s.vy * 10);
+    const tailGrad = ctx.createLinearGradient(
+      s.x, s.y, s.x - s.vx * 10, s.y - s.vy * 10);
+    tailGrad.addColorStop(0, `rgba(255,255,210,${a})`);
+    tailGrad.addColorStop(1, 'transparent');
+    ctx.strokeStyle = tailGrad;
+    ctx.lineWidth   = 2.2;
+    ctx.stroke();
+
+    // RASTERIZATION: bright head pixel
+    ctx.beginPath();
+    ctx.arc(s.x, s.y, 2.5, 0, Math.PI * 2);
+    ctx.fillStyle = `rgba(255,255,255,${a})`;
+    ctx.fill();
+  });
+}
+
+/**
+ * RASTERIZATION: Draw HUD labels for named objects.
+ */
+function rasterizeLabels(alphaPos, betaPos) {
+  ctx.fillStyle = 'rgba(255,255,255,0.55)';
+  ctx.font      = '11px "Courier New"';
+  ctx.fillText('☀ Sol',   CX + sun.radius + 8,           CY + 4);
+  ctx.fillText(alpha.name, alphaPos.x + alpha.radius + 6, alphaPos.y + 4);
+  ctx.fillText(beta.name,  betaPos.x  + beta.radius  + 6, betaPos.y  + 4);
+}
+
+
+// ─────────────────────────────────────────────────────────────────
+// Colour Utilities
+// ─────────────────────────────────────────────────────────────────
+
+/** Convert #RRGGBB + alpha to rgba(...) string */
+function hexAlpha(hex, a) {
+  const r = parseInt(hex.slice(1,3), 16);
+  const g = parseInt(hex.slice(3,5), 16);
+  const b = parseInt(hex.slice(5,7), 16);
+  return `rgba(${r},${g},${b},${a})`;
+}
+
+/** Darken a #RRGGBB colour by a factor (0-1) */
+function darken(hex, factor) {
+  const r = Math.round(parseInt(hex.slice(1,3), 16) * (1 - factor));
+  const g = Math.round(parseInt(hex.slice(3,5), 16) * (1 - factor));
+  const b = Math.round(parseInt(hex.slice(5,7), 16) * (1 - factor));
+  return `rgb(${r},${g},${b})`;
+}
+
+
+// ─────────────────────────────────────────────────────────────────
+// APPLICATION STAGE ④ — Main Render / Simulation Loop
+//
+// requestAnimationFrame drives this at ~60 fps.
+// Each iteration advances the simulation (application stage),
+// which feeds into geometry transforms and finally rasterization.
+// ─────────────────────────────────────────────────────────────────
+
+let lastTime = 0;
+
+function loop(timestamp) {
+  // APPLICATION: compute delta-time in seconds for frame-rate
+  //              independent simulation
+  const dt = Math.min((timestamp - lastTime) / 1000, 0.05);
+  lastTime  = timestamp;
+
+  updateDimensions();
+
+  /* ── APPLICATION STAGE: Update simulation state ──────────────────
+     All per-frame physics / angle advances happen here.
+     In a GPU pipeline this maps to "application stage" work on the
+     CPU before any draw calls are issued.                          */
+
+  // Rotate sun corona
+  sun.rotation += sun.rotSpeed * dt;
+
+  // Advance planet orbital angles
+  alpha.angle    += alpha.orbitSpeed  * dt;
+  alpha.selfRot  += alpha.selfRotSpd  * dt;
+  alpha.moonAngle+= alpha.moonSpeed   * dt;
+
+  beta.angle     += beta.orbitSpeed   * dt;
+  beta.selfRot   += beta.selfRotSpd   * dt;
+
+  // Advance asteroid angles
+  asteroids.forEach(a => { a.angle += a.speed * dt; });
+
+  // Advance & prune shooting stars
+  shootingStars.forEach(s => {
+    s.x   += s.vx;
+    s.y   += s.vy;
+    s.vy  += 0.04;    // gravity pull
+    s.life -= s.decay;
+  });
+  shootingStars = shootingStars.filter(s => s.life > 0);
+
+  // Randomly spawn an auto shooting-star
+  if (Math.random() < 0.006) {
+    shootingStars.push({
+      x     : Math.random() * W,
+      y     : Math.random() * H * 0.25,
+      vx    : (Math.random() - 0.4) * 5,
+      vy    : Math.random() * 2.5 + 1.5,
+      life  : 1.0,
+      decay : 0.018 + Math.random() * 0.012
+    });
+  }
+
+  /* ── RASTERIZATION STAGE: Issue draw calls in painter's order ────
+     Objects drawn back-to-front (furthest first) so that alpha
+     blending works correctly — same as depth-sorted transparency
+     in a real GPU pipeline.                                        */
+
+  const t = timestamp / 1000;   // seconds — convenient for sine-based animation
+
+  rasterizeBackground(t);       // 1. clear + nebula backdrop
+  rasterizeStars(t);            // 2. star field
+  rasterizeAsteroids();         // 3. asteroid belt (between orbits)
+
+  const betaPos  = rasterizePlanet(beta,  t);   // 4. outer planet (further)
+  const alphaPos = rasterizePlanet(alpha, t);   // 5. inner planet (closer)
+
+  rasterizeSun(t);              // 6. sun on top (closest to viewer)
+  rasterizeShootingStars();     // 7. transient effects (foreground)
+  rasterizeLabels(alphaPos, betaPos); // 8. HUD labels
+
+  // APPLICATION: request the next frame
+  requestAnimationFrame(loop);
+}
+
+// APPLICATION STAGE: kick off the loop
+requestAnimationFrame(loop);
+</script>
+</body>
+</html>
